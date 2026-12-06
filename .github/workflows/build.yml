@@ -1,0 +1,177 @@
+
+name: Build Canon Universal Driver RPM
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream tag (blank = latest release)"
+        required: false
+        default: ""
+
+  schedule:
+    - cron: "0 4 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: canon-rpm-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+
+    steps:
+      - name: Check upstream release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM="noble6/canon-universal-driver"
+
+          TAG="$REQUESTED_TAG"
+
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api "repos/$UPSTREAM/releases/latest" \
+              --jq '.tag_name')
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unsupported version: $TAG"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+
+    runs-on: ubuntu-latest
+
+    container:
+      image: registry.fedoraproject.org/fedora:45
+
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y \
+            git \
+            gcc \
+            make \
+            rpm-build \
+            redhat-rpm-config \
+            cups \
+            cups-devel \
+            cups-filters \
+            libusb1-devel \
+            ghostscript \
+            python3 \
+            pkgconf-pkg-config \
+            curl \
+            tar \
+            gzip \
+            findutils \
+            file \
+            systemd-rpm-macros
+
+      - name: Checkout packaging repository
+        uses: actions/checkout@v4
+
+      - name: Download upstream source
+        run: |
+          mkdir -p rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+
+          curl --fail --location --retry 3 \
+            "https://github.com/noble6/canon-universal-driver/archive/refs/tags/${TAG}.tar.gz" \
+            -o "rpmbuild/SOURCES/canon-universal-driver-${VERSION}.tar.gz"
+
+          cp canon-ivec-driver.spec rpmbuild/SPECS/
+
+      - name: Build native RPM
+        run: |
+          rpmbuild -ba \
+            --define "_topdir $PWD/rpmbuild" \
+            --define "pkgver $VERSION" \
+            rpmbuild/SPECS/canon-ivec-driver.spec
+
+      - name: Validate and collect packages
+        run: |
+          mkdir -p release
+
+          find rpmbuild/RPMS \
+            -name '*.rpm' \
+            -exec cp {} release/ \;
+
+          find rpmbuild/SRPMS \
+            -name '*.rpm' \
+            -exec cp {} release/ \;
+
+          cp rpmbuild/SOURCES/*.tar.gz release/
+
+          for package in release/*.rpm; do
+            rpm -qip "$package"
+          done
+
+          cd release
+          sha256sum *.rpm *.tar.gz > SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: canon-driver-rpm
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: canon-driver-rpm
+          path: release
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Canon Universal Driver $VERSION - Fedora RPM" \
+            --notes "Unofficial native Fedora 45 x86_64 build of Canon Universal Driver.
+
+          Upstream release:
+          https://github.com/noble6/canon-universal-driver/releases/tag/$TAG
+
+          Includes binary RPM, source RPM, original source archive and SHA256 checksums." \
+            release/*
